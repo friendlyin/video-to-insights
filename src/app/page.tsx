@@ -2,34 +2,28 @@
 
 import { FormEvent, startTransition, useEffect, useState } from "react";
 
-type ActiveDownload = {
+type PipelineStage = "download" | "audio" | "transcript" | "complete";
+type PipelineState = "queued" | "running" | "paused" | "completed" | "failed";
+
+type ProcessingItem = {
   id: string;
   url: string;
-  status: "queued" | "downloading";
-  createdAt: number;
-  startedAt?: number;
-};
-
-type VideoRecord = {
-  fileName: string;
-  filePath: string;
   displayName: string;
   videoId: string | null;
-  sizeBytes: number;
-  modifiedAt: number;
-  audioStatus: "missing" | "queued" | "extracting" | "available" | "failed";
+  createdAt: number;
+  updatedAt: number;
+  stage: PipelineStage;
+  state: PipelineState;
+  pauseRequested: boolean;
+  fileName?: string;
+  filePath?: string;
+  sizeBytes?: number;
+  modifiedAt?: number;
   audioFileName?: string;
   audioFilePath?: string;
-  audioError?: string;
-  transcriptStatus:
-    | "missing"
-    | "queued"
-    | "transcribing"
-    | "available"
-    | "failed";
   transcriptFileName?: string;
   transcriptFilePath?: string;
-  transcriptError?: string;
+  error?: string;
 };
 
 type FailureSummary = {
@@ -49,14 +43,22 @@ type DependencyStatus = {
 
 type MediaLibraryState = {
   dependencies: DependencyStatus[];
-  activeDownloads: ActiveDownload[];
-  videos: VideoRecord[];
+  pipelines: ProcessingItem[];
   recentFailures: FailureSummary[];
 };
 
 type BannerState = {
   status: "idle" | "loading" | "success" | "error";
   message: string;
+};
+
+type TranscriptView = "transcript" | "instruction";
+
+type TranscriptPanelState = {
+  status: "idle" | "loading" | "ready" | "error";
+  transcript?: string;
+  agentInstruction?: string;
+  error?: string;
 };
 
 const initialBanner: BannerState = {
@@ -69,14 +71,16 @@ export default function Home() {
   const [banner, setBanner] = useState<BannerState>(initialBanner);
   const [libraryState, setLibraryState] = useState<MediaLibraryState>({
     dependencies: [],
-    activeDownloads: [],
-    videos: [],
+    pipelines: [],
     recentFailures: [],
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [audioRequests, setAudioRequests] = useState<Record<string, boolean>>({});
-  const [transcriptRequests, setTranscriptRequests] = useState<
-    Record<string, boolean>
+  const [videoRequests, setVideoRequests] = useState<Record<string, boolean>>({});
+  const [selectedViewById, setSelectedViewById] = useState<
+    Record<string, TranscriptView>
+  >({});
+  const [transcriptPanels, setTranscriptPanels] = useState<
+    Record<string, TranscriptPanelState>
   >({});
 
   useEffect(() => {
@@ -99,7 +103,7 @@ export default function Home() {
             message:
               error instanceof Error
                 ? error.message
-                : "Unable to load the current download state.",
+                : "Unable to load the current processing state.",
           });
         }
       }
@@ -132,7 +136,7 @@ export default function Home() {
     setIsSubmitting(true);
     setBanner({
       status: "loading",
-      message: "Queueing video downloads...",
+      message: "Adding videos to the processing queue...",
     });
 
     try {
@@ -170,10 +174,7 @@ export default function Home() {
         setUrlInput("");
       }
 
-      const nextState = await fetchLibraryState();
-      startTransition(() => {
-        setLibraryState(nextState);
-      });
+      await refreshLibraryState();
     } catch (error) {
       setBanner({
         status: "error",
@@ -187,106 +188,170 @@ export default function Home() {
     }
   }
 
-  async function handleAudioExtraction(fileName: string) {
-    setAudioRequests((current) => ({ ...current, [fileName]: true }));
+  async function handleVideoAction(
+    item: ProcessingItem,
+    action: "pause" | "resume" | "delete",
+  ) {
+    setVideoRequests((current) => ({ ...current, [item.id]: true }));
     setBanner({
       status: "loading",
-      message: `Queueing audio extraction for ${fileName}...`,
+      message:
+        action === "pause"
+          ? `Pausing ${item.displayName}...`
+          : action === "resume"
+            ? `Continuing ${item.displayName}...`
+            : `Deleting ${item.displayName}...`,
     });
 
     try {
-      const response = await fetch("/api/youtube/audio", {
-        method: "POST",
+      const response = await fetch("/api/youtube/videos", {
+        method: action === "delete" ? "DELETE" : "PATCH",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ fileName }),
+        body:
+          action === "delete"
+            ? JSON.stringify({ id: item.id })
+            : JSON.stringify({ id: item.id, action }),
       });
-      const payload = (await response.json()) as
-        | { status?: string; error?: string }
-        | null;
+      const payload = (await response.json()) as { error?: string } | null;
 
       if (!response.ok) {
-        throw new Error(payload?.error ?? "Unable to start audio extraction.");
+        throw new Error(payload?.error ?? "Unable to update the selected video.");
+      }
+
+      if (action === "delete") {
+        setSelectedViewById((current) => {
+          const next = { ...current };
+          delete next[item.id];
+          return next;
+        });
+        setTranscriptPanels((current) => {
+          const next = { ...current };
+          delete next[item.id];
+          return next;
+        });
       }
 
       setBanner({
         status: "success",
         message:
-          payload?.status === "available"
-            ? `Audio already exists for ${fileName}.`
-            : `Audio extraction queued for ${fileName}.`,
+          action === "pause"
+            ? `${item.displayName} will pause after the current step.`
+            : action === "resume"
+              ? `${item.displayName} will continue processing.`
+              : `${item.displayName} was removed from the queue.`,
       });
-      const nextState = await fetchLibraryState();
-      startTransition(() => {
-        setLibraryState(nextState);
-      });
+
+      await refreshLibraryState();
     } catch (error) {
       setBanner({
         status: "error",
         message:
           error instanceof Error
             ? error.message
-            : "Unable to start audio extraction.",
+            : "Unable to update the selected video.",
       });
     } finally {
-      setAudioRequests((current) => {
+      setVideoRequests((current) => {
         const next = { ...current };
-        delete next[fileName];
+        delete next[item.id];
         return next;
       });
     }
   }
 
-  async function handleTranscriptGeneration(fileName: string) {
-    setTranscriptRequests((current) => ({ ...current, [fileName]: true }));
-    setBanner({
-      status: "loading",
-      message: `Queueing transcription for ${fileName}...`,
-    });
+  async function handleInspectorSelection(
+    item: ProcessingItem,
+    view: TranscriptView,
+  ) {
+    setSelectedViewById((current) => ({ ...current, [item.id]: view }));
+
+    if (!item.fileName || transcriptPanels[item.id]?.status === "ready") {
+      return;
+    }
+
+    if (transcriptPanels[item.id]?.status === "loading") {
+      return;
+    }
+
+    setTranscriptPanels((current) => ({
+      ...current,
+      [item.id]: { status: "loading" },
+    }));
 
     try {
-      const response = await fetch("/api/youtube/transcript", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
+      const response = await fetch(
+        `/api/youtube/transcript?fileName=${encodeURIComponent(item.fileName)}`,
+        {
+          cache: "no-store",
         },
-        body: JSON.stringify({ fileName }),
-      });
+      );
       const payload = (await response.json()) as
-        | { status?: string; error?: string }
+        | {
+            transcript?: string;
+            agentInstruction?: string;
+            error?: string;
+          }
         | null;
 
       if (!response.ok) {
-        throw new Error(payload?.error ?? "Unable to start transcription.");
+        throw new Error(payload?.error ?? "Unable to load the transcript.");
       }
 
+      setTranscriptPanels((current) => ({
+        ...current,
+        [item.id]: {
+          status: "ready",
+          transcript: payload?.transcript ?? "",
+          agentInstruction: payload?.agentInstruction ?? "",
+        },
+      }));
+    } catch (error) {
+      setTranscriptPanels((current) => ({
+        ...current,
+        [item.id]: {
+          status: "error",
+          error:
+            error instanceof Error
+              ? error.message
+              : "Unable to load the transcript.",
+        },
+      }));
+    }
+  }
+
+  async function handleCopy(itemId: string, view: TranscriptView) {
+    const panel = transcriptPanels[itemId];
+    const text =
+      view === "instruction" ? panel?.agentInstruction : panel?.transcript;
+
+    if (!text) {
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(text);
       setBanner({
         status: "success",
         message:
-          payload?.status === "available"
-            ? `Transcript already exists for ${fileName}.`
-            : `Transcription queued for ${fileName}.`,
+          view === "instruction"
+            ? "The instruction for agent was copied."
+            : "The transcript was copied.",
       });
-      const nextState = await fetchLibraryState();
-      startTransition(() => {
-        setLibraryState(nextState);
-      });
-    } catch (error) {
+    } catch {
       setBanner({
         status: "error",
-        message:
-          error instanceof Error
-            ? error.message
-            : "Unable to start transcription.",
-      });
-    } finally {
-      setTranscriptRequests((current) => {
-        const next = { ...current };
-        delete next[fileName];
-        return next;
+        message: "Unable to copy to the clipboard.",
       });
     }
+  }
+
+  async function refreshLibraryState() {
+    const nextState = await fetchLibraryState();
+    startTransition(() => {
+      setLibraryState(nextState);
+    });
   }
 
   const hasPendingSetup = libraryState.dependencies.some(
@@ -304,7 +369,8 @@ export default function Home() {
             Local video processing queue
           </h1>
           <p className="text-sm text-slate-600 sm:text-base">
-            Imports, audio tracks, and transcripts are saved in{" "}
+            Videos move from download to audio extraction to transcription
+            automatically. All generated files are saved in{" "}
             <code className="rounded bg-white/75 px-2 py-1 text-xs sm:text-sm">
               downloads/
             </code>
@@ -363,8 +429,8 @@ export default function Home() {
           <div className="space-y-1">
             <h2 className="text-lg font-semibold text-slate-950">Add links</h2>
             <p className="text-sm text-slate-600">
-              Paste one or many YouTube URLs. New items can be added while the queue
-              is running.
+              Paste one or many YouTube URLs. New videos can be added while the
+              queue is running.
             </p>
           </div>
 
@@ -412,50 +478,236 @@ export default function Home() {
         <section className="rounded-[1.5rem] border border-slate-900/10 bg-white/85 p-5 shadow-[0_16px_40px_rgba(15,23,42,0.06)]">
           <div className="flex items-center justify-between gap-4">
             <h2 className="text-lg font-semibold text-slate-950">
-              Active downloads
+              Processing queue
             </h2>
             <span className="rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold text-white">
-              {libraryState.activeDownloads.length}
+              {libraryState.pipelines.length}
             </span>
           </div>
 
-          <div className="mt-4 space-y-3">
-            {libraryState.activeDownloads.length > 0 ? (
-              libraryState.activeDownloads.map((download) => (
-                <article
-                  key={download.id}
-                  className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"
-                >
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-slate-900">
-                        {download.url}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        Added {formatTimestamp(download.createdAt)}
-                      </p>
+          <div className="mt-4 space-y-4">
+            {libraryState.pipelines.length > 0 ? (
+              libraryState.pipelines.map((item) => {
+                const selectedView = selectedViewById[item.id] ?? "transcript";
+                const panelState = transcriptPanels[item.id];
+                const isBusy = videoRequests[item.id] === true;
+                const canPause =
+                  item.stage !== "complete" &&
+                  item.state !== "failed" &&
+                  item.state !== "paused" &&
+                  !item.pauseRequested;
+                const canResume =
+                  item.stage !== "complete" &&
+                  item.state !== "failed" &&
+                  (item.state === "paused" || item.pauseRequested);
+                const isComplete =
+                  item.stage === "complete" && item.state === "completed";
+
+                return (
+                  <article
+                    key={item.id}
+                    className="rounded-[1.4rem] border border-slate-200 bg-white p-4 shadow-[0_10px_24px_rgba(15,23,42,0.04)]"
+                  >
+                    <div className="flex flex-col gap-4">
+                      <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                        <div className="min-w-0 space-y-2">
+                          <p className="truncate text-base font-semibold text-slate-950">
+                            {item.displayName}
+                          </p>
+                          {item.url ? (
+                            <p className="truncate text-xs text-slate-500">
+                              {item.url}
+                            </p>
+                          ) : null}
+                          {item.filePath ? (
+                            <p className="text-xs text-slate-500">
+                              <code>{item.filePath}</code>
+                            </p>
+                          ) : null}
+                          <p className="text-xs text-slate-500">
+                            {buildTimestampLine(item)}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-col items-start gap-2 lg:items-end">
+                          <span
+                            className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${buildStatusClasses(
+                              item,
+                            )}`}
+                          >
+                            {buildStatusLabel(item)}
+                          </span>
+                          <p className="max-w-sm text-xs text-slate-500 lg:text-right">
+                            {buildStatusDetail(item)}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                        {canPause ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleVideoAction(item, "pause")}
+                            disabled={isBusy}
+                            className="inline-flex h-10 items-center justify-center rounded-2xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-900 transition hover:border-slate-950 hover:bg-slate-50 disabled:cursor-wait disabled:border-slate-200 disabled:text-slate-400"
+                          >
+                            {isBusy ? "Working..." : "Pause"}
+                          </button>
+                        ) : null}
+
+                        {canResume ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleVideoAction(item, "resume")}
+                            disabled={isBusy}
+                            className="inline-flex h-10 items-center justify-center rounded-2xl bg-slate-950 px-4 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-wait disabled:bg-slate-500"
+                          >
+                            {isBusy ? "Working..." : "Continue"}
+                          </button>
+                        ) : null}
+
+                        <button
+                          type="button"
+                          onClick={() => void handleVideoAction(item, "delete")}
+                          disabled={isBusy}
+                          className="inline-flex h-10 items-center justify-center rounded-2xl bg-rose-50 px-4 text-sm font-semibold text-rose-700 transition hover:bg-rose-100 disabled:cursor-wait disabled:bg-rose-50 disabled:text-rose-400"
+                        >
+                          {isBusy ? "Working..." : "Delete"}
+                        </button>
+                      </div>
+
+                      <div className="grid gap-3 sm:grid-cols-3">
+                        <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
+                            Video
+                          </p>
+                          <p className="mt-2 break-words">
+                            {item.filePath
+                              ? item.sizeBytes
+                                ? `${item.filePath} • ${formatBytes(item.sizeBytes)}`
+                                : item.filePath
+                              : "Waiting for download."}
+                          </p>
+                        </div>
+
+                        <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
+                            Audio
+                          </p>
+                          <p className="mt-2 break-words">
+                            {item.audioFilePath
+                              ? item.audioFilePath
+                              : item.stage === "download" && !item.filePath
+                                ? "Available after download."
+                                : item.stage === "audio" || item.stage === "transcript" || isComplete
+                                  ? "Pending or in progress."
+                                  : "Not created yet."}
+                          </p>
+                        </div>
+
+                        <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
+                          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
+                            Transcript
+                          </p>
+                          <p className="mt-2 break-words">
+                            {item.transcriptFilePath
+                              ? item.transcriptFilePath
+                              : isComplete
+                                ? "Ready."
+                                : item.stage === "transcript"
+                                  ? "Pending or in progress."
+                                  : "Available after audio extraction."}
+                          </p>
+                        </div>
+                      </div>
+
+                      {item.state === "failed" && item.error ? (
+                        <div className="rounded-2xl bg-rose-50 px-4 py-3 text-sm text-rose-700">
+                          {item.error}
+                        </div>
+                      ) : null}
+
+                      {isComplete && item.fileName ? (
+                        <div className="rounded-[1.35rem] border border-slate-200 bg-slate-50 p-4">
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleInspectorSelection(item, "transcript")
+                                }
+                                className={`inline-flex h-10 items-center justify-center rounded-2xl px-4 text-sm font-semibold transition ${
+                                  selectedView === "transcript"
+                                    ? "bg-slate-950 text-white"
+                                    : "border border-slate-300 bg-white text-slate-900 hover:border-slate-950 hover:bg-slate-50"
+                                }`}
+                              >
+                                Transcript
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleInspectorSelection(item, "instruction")
+                                }
+                                className={`inline-flex h-10 items-center justify-center rounded-2xl px-4 text-sm font-semibold transition ${
+                                  selectedView === "instruction"
+                                    ? "bg-slate-950 text-white"
+                                    : "border border-slate-300 bg-white text-slate-900 hover:border-slate-950 hover:bg-slate-50"
+                                }`}
+                              >
+                                Instruction for agent
+                              </button>
+                            </div>
+
+                            {panelState?.status === "ready" ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(item.id, selectedView)}
+                                className="inline-flex h-10 items-center justify-center rounded-2xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-900 transition hover:border-slate-950 hover:bg-slate-50"
+                              >
+                                {selectedView === "instruction"
+                                  ? "Copy instruction"
+                                  : "Copy transcript"}
+                              </button>
+                            ) : null}
+                          </div>
+
+                          <div className="mt-4 rounded-2xl bg-white px-4 py-4 shadow-[inset_0_0_0_1px_rgba(148,163,184,0.18)]">
+                            {panelState?.status === "loading" ? (
+                              <p className="text-sm text-slate-500">
+                                Loading content...
+                              </p>
+                            ) : panelState?.status === "error" ? (
+                              <p className="text-sm text-rose-700">
+                                {panelState.error}
+                              </p>
+                            ) : panelState?.status === "ready" ? (
+                              <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap break-words text-sm leading-6 text-slate-700">
+                                {selectedView === "instruction"
+                                  ? panelState.agentInstruction
+                                  : panelState.transcript}
+                              </pre>
+                            ) : (
+                              <p className="text-sm text-slate-500">
+                                Select a tab to load the content.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
-                    <span
-                      className={`inline-flex w-fit rounded-full px-3 py-1 text-xs font-semibold ${
-                        download.status === "downloading"
-                          ? "bg-amber-100 text-amber-800"
-                          : "bg-slate-200 text-slate-700"
-                      }`}
-                    >
-                      {download.status === "downloading" ? "Downloading" : "Queued"}
-                    </span>
-                  </div>
-                </article>
-              ))
+                  </article>
+                );
+              })
             ) : (
               <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-8 text-sm text-slate-500">
-                No downloads in progress.
+                No videos are queued yet.
               </div>
             )}
           </div>
 
           {libraryState.recentFailures.length > 0 ? (
-            <div className="mt-4 space-y-3">
+            <div className="mt-6 space-y-3">
               <p className="text-xs font-semibold uppercase tracking-[0.24em] text-rose-600">
                 Recent failures
               </p>
@@ -477,142 +729,6 @@ export default function Home() {
               ))}
             </div>
           ) : null}
-        </section>
-
-        <section className="rounded-[1.5rem] border border-slate-900/10 bg-white/85 p-5 shadow-[0_16px_40px_rgba(15,23,42,0.06)]">
-          <div className="flex items-center justify-between gap-4">
-            <h2 className="text-lg font-semibold text-slate-950">
-              Downloaded videos
-            </h2>
-            <span className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-slate-700 shadow-sm">
-              {libraryState.videos.length}
-            </span>
-          </div>
-
-          <div className="mt-4 space-y-3">
-            {libraryState.videos.length > 0 ? (
-              libraryState.videos.map((video) => (
-                <article
-                  key={video.fileName}
-                  className="rounded-[1.4rem] border border-slate-200 bg-white p-4 shadow-[0_10px_24px_rgba(15,23,42,0.04)]"
-                >
-                  <div className="flex flex-col gap-4">
-                    <div className="space-y-2">
-                      <p className="truncate text-base font-semibold text-slate-950">
-                        {video.displayName}
-                      </p>
-                      <p className="text-xs text-slate-500">
-                        <code>{video.filePath}</code>
-                      </p>
-                      <p className="text-xs text-slate-500">
-                        {formatBytes(video.sizeBytes)} • Updated{" "}
-                        {formatTimestamp(video.modifiedAt)}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-                      {video.audioStatus === "missing" ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleAudioExtraction(video.fileName)}
-                          disabled={audioRequests[video.fileName] === true}
-                          className="inline-flex h-10 items-center justify-center rounded-2xl bg-slate-950 px-4 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-wait disabled:bg-slate-500"
-                        >
-                          {audioRequests[video.fileName] ? "Queueing..." : "Extract audio"}
-                        </button>
-                      ) : (
-                        <span
-                          className={`inline-flex h-10 items-center justify-center rounded-2xl px-4 text-xs font-semibold ${
-                            video.audioStatus === "available"
-                              ? "bg-emerald-100 text-emerald-800"
-                              : video.audioStatus === "queued"
-                                ? "bg-slate-200 text-slate-700"
-                                : video.audioStatus === "extracting"
-                                  ? "bg-amber-100 text-amber-800"
-                                  : "bg-rose-100 text-rose-700"
-                          }`}
-                        >
-                          {video.audioStatus === "available"
-                            ? "Audio ready"
-                            : video.audioStatus === "queued"
-                              ? "Audio queued"
-                              : video.audioStatus === "extracting"
-                                ? "Extracting audio"
-                                : "Audio failed"}
-                        </span>
-                      )}
-
-                      {video.audioStatus === "available" &&
-                      video.transcriptStatus === "missing" ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleTranscriptGeneration(video.fileName)}
-                          disabled={transcriptRequests[video.fileName] === true}
-                          className="inline-flex h-10 items-center justify-center rounded-2xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-900 transition hover:border-slate-950 hover:bg-slate-50 disabled:cursor-wait disabled:border-slate-200 disabled:text-slate-400"
-                        >
-                          {transcriptRequests[video.fileName]
-                            ? "Queueing..."
-                            : "Transcribe audio"}
-                        </button>
-                      ) : (
-                        <span
-                          className={`inline-flex h-10 items-center justify-center rounded-2xl px-4 text-xs font-semibold ${
-                            video.audioStatus !== "available"
-                              ? "bg-slate-100 text-slate-500"
-                              : video.transcriptStatus === "available"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : video.transcriptStatus === "queued"
-                                  ? "bg-slate-200 text-slate-700"
-                                  : video.transcriptStatus === "transcribing"
-                                    ? "bg-amber-100 text-amber-800"
-                                    : video.transcriptStatus === "failed"
-                                      ? "bg-rose-100 text-rose-700"
-                                      : "bg-slate-100 text-slate-500"
-                          }`}
-                        >
-                          {video.audioStatus !== "available"
-                            ? "Waiting for audio"
-                            : video.transcriptStatus === "available"
-                              ? "Transcript ready"
-                              : video.transcriptStatus === "queued"
-                                ? "Transcript queued"
-                                : video.transcriptStatus === "transcribing"
-                                  ? "Transcribing"
-                                  : video.transcriptStatus === "failed"
-                                    ? "Transcript failed"
-                                    : "Transcript missing"}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
-                        <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
-                          Audio
-                        </p>
-                        <p className="mt-2">
-                          {describeAudioState(video)}
-                        </p>
-                      </div>
-
-                      <div className="rounded-2xl bg-slate-50 px-4 py-3 text-sm text-slate-600">
-                        <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-500">
-                          Transcript
-                        </p>
-                        <p className="mt-2">
-                          {describeTranscriptState(video)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                </article>
-              ))
-            ) : (
-              <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-8 text-sm text-slate-500">
-                Downloaded videos appear here.
-              </div>
-            )}
-          </div>
         </section>
       </section>
     </main>
@@ -639,7 +755,9 @@ function buildQueueMessage(
 
   if (queuedCount > 0) {
     parts.push(
-      queuedCount === 1 ? "1 video added to the queue." : `${queuedCount} videos added to the queue.`,
+      queuedCount === 1
+        ? "1 video added to the queue."
+        : `${queuedCount} videos added to the queue.`,
     );
   }
 
@@ -689,48 +807,102 @@ function formatTimestamp(value: number) {
   }).format(value);
 }
 
-function describeAudioState(video: VideoRecord) {
-  if (video.audioStatus === "available") {
-    return `Saved to ${video.audioFilePath ?? video.audioFileName}.`;
+function buildTimestampLine(item: ProcessingItem) {
+  const parts = [`Added ${formatTimestamp(item.createdAt)}`];
+
+  if (item.modifiedAt) {
+    parts.push(`Updated ${formatTimestamp(item.modifiedAt)}`);
   }
 
-  if (video.audioStatus === "failed") {
-    return video.audioError ?? "Audio extraction failed.";
-  }
-
-  if (video.audioStatus === "queued") {
-    return "Waiting for an extraction slot.";
-  }
-
-  if (video.audioStatus === "extracting") {
-    return "Extraction in progress.";
-  }
-
-  return "Not created yet.";
+  return parts.join(" • ");
 }
 
-function describeTranscriptState(video: VideoRecord) {
-  if (video.audioStatus !== "available") {
-    return "Available after audio extraction.";
+function buildStatusClasses(item: ProcessingItem) {
+  if (item.state === "failed") {
+    return "bg-rose-100 text-rose-700";
   }
 
-  if (video.transcriptStatus === "available") {
-    return `Saved to ${video.transcriptFilePath ?? video.transcriptFileName}.`;
+  if (item.stage === "complete" && item.state === "completed") {
+    return "bg-emerald-100 text-emerald-800";
   }
 
-  if (video.transcriptStatus === "failed") {
-    return video.transcriptError ?? "Transcription failed.";
+  if (item.state === "paused" || item.pauseRequested) {
+    return "bg-amber-100 text-amber-800";
   }
 
-  if (video.transcriptStatus === "queued") {
-    return "Waiting for a transcription slot.";
+  if (item.state === "running") {
+    return "bg-sky-100 text-sky-800";
   }
 
-  if (video.transcriptStatus === "transcribing") {
-    return "Transcription in progress.";
+  return "bg-slate-200 text-slate-700";
+}
+
+function buildStatusLabel(item: ProcessingItem) {
+  if (item.state === "failed") {
+    return item.stage === "download"
+      ? "Download failed"
+      : item.stage === "audio"
+        ? "Audio extraction failed"
+        : "Transcription failed";
   }
 
-  return "Not created yet.";
+  if (item.stage === "complete" && item.state === "completed") {
+    return "Transcript ready";
+  }
+
+  if (item.state === "running") {
+    return item.stage === "download"
+      ? "Downloading"
+      : item.stage === "audio"
+        ? "Extracting audio"
+        : "Transcribing";
+  }
+
+  if (item.state === "paused") {
+    return item.stage === "download"
+      ? "Paused before download"
+      : item.stage === "audio"
+        ? "Paused before audio extraction"
+        : "Paused before transcription";
+  }
+
+  return item.stage === "download"
+    ? "Queued for download"
+    : item.stage === "audio"
+      ? "Queued for audio extraction"
+      : "Queued for transcription";
+}
+
+function buildStatusDetail(item: ProcessingItem) {
+  if (item.state === "failed") {
+    return item.error ?? "The current step failed.";
+  }
+
+  if (item.stage === "complete" && item.state === "completed") {
+    return "The transcript is ready to review or copy into another AI tool.";
+  }
+
+  if (item.state === "running" && item.pauseRequested) {
+    return "The current step will finish, then the video will wait for Continue.";
+  }
+
+  if (item.state === "paused") {
+    return "Processing is paused until Continue is clicked.";
+  }
+
+  if (item.state === "running") {
+    return item.stage === "download"
+      ? "The video file is being downloaded now."
+      : item.stage === "audio"
+        ? "The video file is ready and audio extraction is running."
+        : "The audio file is ready and transcription is running.";
+  }
+
+  return item.stage === "download"
+    ? "Waiting for a download slot."
+    : item.stage === "audio"
+      ? "Waiting for an audio extraction slot."
+      : "Waiting for a transcription slot.";
 }
 
 async function fetchLibraryState(): Promise<MediaLibraryState> {

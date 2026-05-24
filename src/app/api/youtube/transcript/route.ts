@@ -1,12 +1,12 @@
-import { queueTranscriptGeneration } from "@/lib/media-manager";
+import { getTranscriptBundle } from "@/lib/media-manager";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-export async function POST(request: Request) {
+export async function GET(request: Request) {
   try {
-    const body = (await request.json()) as { fileName?: unknown };
-    const fileName =
-      typeof body.fileName === "string" ? body.fileName.trim() : "";
+    const { searchParams } = new URL(request.url);
+    const fileName = searchParams.get("fileName")?.trim() ?? "";
 
     if (!fileName) {
       return Response.json(
@@ -15,14 +15,24 @@ export async function POST(request: Request) {
       );
     }
 
-    const result = await queueTranscriptGeneration(fileName);
-    return Response.json(result, { status: 202 });
+    const result = await getTranscriptBundle(fileName);
+    return Response.json(result);
   } catch (error) {
     const message =
       error instanceof Error
         ? error.message
-        : "Unable to start transcription.";
+        : "Unable to load the transcript.";
 
-    return Response.json({ error: message }, { status: 500 });
+    return Response.json(
+      { error: message },
+      { status: message === "The transcript is not available yet." ? 404 : 500 },
+    );
   }
+}
+
+export async function POST() {
+  return Response.json(
+    { error: "Manual transcript queueing is no longer supported." },
+    { status: 410 },
+  );
 }

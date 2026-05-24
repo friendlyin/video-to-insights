@@ -5,6 +5,7 @@ import {
   chmod,
   mkdir,
   readdir,
+  readFile,
   rename,
   rm,
   stat,
@@ -55,57 +56,46 @@ const MAX_CONCURRENT_TRANSCRIPT_JOBS = 1;
 const MAX_FAILURES = 8;
 const FFMPEG_RELEASE = "b6.1.1";
 
-export type DownloadJobStatus = "queued" | "downloading";
-export type AudioStatus =
-  | "missing"
-  | "queued"
-  | "extracting"
-  | "available"
-  | "failed";
-export type TranscriptStatus =
-  | "missing"
-  | "queued"
-  | "transcribing"
-  | "available"
-  | "failed";
+export type PipelineStage = "download" | "audio" | "transcript" | "complete";
+export type PipelineState = "queued" | "running" | "paused" | "completed" | "failed";
 
-type DownloadJob = {
+type PipelineRecord = {
   id: string;
   url: string;
   normalizedUrl: string;
   videoId: string | null;
-  status: "queued" | "downloading" | "completed" | "failed";
+  displayName: string;
   createdAt: number;
-  startedAt?: number;
-  finishedAt?: number;
+  updatedAt: number;
+  stage: PipelineStage;
+  state: PipelineState;
+  pauseRequested: boolean;
+  deleted: boolean;
   fileName?: string;
   filePath?: string;
-  error?: string;
-};
-
-type AudioJob = {
-  videoFileName: string;
-  videoStem: string;
-  status: "queued" | "extracting" | "completed" | "failed";
-  createdAt: number;
-  startedAt?: number;
-  finishedAt?: number;
+  sizeBytes?: number;
+  modifiedAt?: number;
   audioFileName?: string;
   audioFilePath?: string;
-  error?: string;
-};
-
-type TranscriptJob = {
-  videoFileName: string;
-  videoStem: string;
-  audioFileName: string;
-  status: "queued" | "transcribing" | "completed" | "failed";
-  createdAt: number;
-  startedAt?: number;
-  finishedAt?: number;
   transcriptFileName?: string;
   transcriptFilePath?: string;
   error?: string;
+  startedAt?: number;
+  finishedAt?: number;
+  activeController?: AbortController;
+};
+
+type ExistingVideoAsset = {
+  fileName: string;
+  filePath: string;
+  displayName: string;
+  videoId: string | null;
+  sizeBytes: number;
+  modifiedAt: number;
+  audioFileName?: string;
+  audioFilePath?: string;
+  transcriptFileName?: string;
+  transcriptFilePath?: string;
 };
 
 type FailureRecord = {
@@ -117,9 +107,7 @@ type FailureRecord = {
 };
 
 type MediaManagerStore = {
-  downloadJobs: Map<string, DownloadJob>;
-  audioJobs: Map<string, AudioJob>;
-  transcriptJobs: Map<string, TranscriptJob>;
+  pipelines: Map<string, PipelineRecord>;
   recentFailures: FailureRecord[];
   activeDownloads: number;
   activeAudioJobs: number;
@@ -132,29 +120,25 @@ type MediaManagerStore = {
   whisperInstallPromise: Promise<string> | null;
 };
 
-export type ActiveDownload = {
+export type ProcessingItem = {
   id: string;
   url: string;
-  status: DownloadJobStatus;
-  createdAt: number;
-  startedAt?: number;
-};
-
-export type VideoRecord = {
-  fileName: string;
-  filePath: string;
   displayName: string;
   videoId: string | null;
-  sizeBytes: number;
-  modifiedAt: number;
-  audioStatus: AudioStatus;
+  createdAt: number;
+  updatedAt: number;
+  stage: PipelineStage;
+  state: PipelineState;
+  pauseRequested: boolean;
+  fileName?: string;
+  filePath?: string;
+  sizeBytes?: number;
+  modifiedAt?: number;
   audioFileName?: string;
   audioFilePath?: string;
-  audioError?: string;
-  transcriptStatus: TranscriptStatus;
   transcriptFileName?: string;
   transcriptFilePath?: string;
-  transcriptError?: string;
+  error?: string;
 };
 
 export type FailureSummary = {
@@ -174,8 +158,7 @@ export type DependencyStatus = {
 
 export type MediaLibraryState = {
   dependencies: DependencyStatus[];
-  activeDownloads: ActiveDownload[];
-  videos: VideoRecord[];
+  pipelines: ProcessingItem[];
   recentFailures: FailureSummary[];
 };
 
@@ -185,16 +168,9 @@ export type EnqueueDownloadsResult = {
   invalidUrls: string[];
 };
 
-export type QueueAudioResult = {
-  status: "queued" | "available" | "extracting";
-  audioFileName?: string;
-  audioFilePath?: string;
-};
-
-export type QueueTranscriptResult = {
-  status: "queued" | "available" | "transcribing";
-  transcriptFileName?: string;
-  transcriptFilePath?: string;
+export type TranscriptBundle = {
+  transcript: string;
+  agentInstruction: string;
 };
 
 declare global {
@@ -206,23 +182,17 @@ const mediaManager =
   (globalThis.__videoToInsightsMediaManager = createMediaManagerStore());
 
 export async function getMediaLibraryState(): Promise<MediaLibraryState> {
+  await syncPipelineStoreFromDisk();
+
   const dependencies = await getDependencyStatuses();
-  const videos = await listDownloadedVideos();
-  const activeDownloads = Array.from(mediaManager.downloadJobs.values())
-    .filter(isActiveDownloadJob)
-    .sort((left, right) => left.createdAt - right.createdAt)
-    .map((job) => ({
-      id: job.id,
-      url: job.url,
-      status: job.status,
-      createdAt: job.createdAt,
-      startedAt: job.startedAt,
-    }));
+  const pipelines = Array.from(mediaManager.pipelines.values())
+    .filter((record) => !record.deleted)
+    .sort(comparePipelineRecords)
+    .map(toProcessingItem);
 
   return {
     dependencies,
-    activeDownloads,
-    videos,
+    pipelines,
     recentFailures: [...mediaManager.recentFailures].sort(
       (left, right) => right.createdAt - left.createdAt,
     ),
@@ -233,13 +203,14 @@ export async function enqueueDownloads(
   rawUrls: string[],
 ): Promise<EnqueueDownloadsResult> {
   await mkdir(DOWNLOADS_DIR, { recursive: true });
+  await syncPipelineStoreFromDisk();
 
   const invalidUrls: string[] = [];
   const skippedUrls: string[] = [];
-  const existingVideos = await listDownloadedVideos();
+  const existingAssets = await collectDownloadedMedia();
   const existingVideoIds = new Set(
-    existingVideos
-      .map((video) => video.videoId)
+    existingAssets
+      .map((asset) => asset.videoId)
       .filter((value): value is string => Boolean(value)),
   );
   const seenUrls = new Set<string>();
@@ -260,27 +231,32 @@ export async function enqueueDownloads(
 
     const normalizedUrl = normalizeYoutubeUrl(url);
     const videoId = extractYoutubeVideoId(url);
-    const alreadyQueued = Array.from(mediaManager.downloadJobs.values()).some(
-      (job) =>
-        (job.status === "queued" || job.status === "downloading") &&
-        (job.normalizedUrl === normalizedUrl ||
-          (videoId !== null && job.videoId === videoId)),
+    const alreadyTracked = Array.from(mediaManager.pipelines.values()).some(
+      (record) =>
+        !record.deleted &&
+        (record.normalizedUrl === normalizedUrl ||
+          (videoId !== null && record.videoId === videoId)),
     );
 
-    if (alreadyQueued || (videoId !== null && existingVideoIds.has(videoId))) {
+    if (alreadyTracked || (videoId !== null && existingVideoIds.has(videoId))) {
       skippedUrls.push(url);
       continue;
     }
 
-    const jobId = randomUUID();
+    const id = randomUUID();
 
-    mediaManager.downloadJobs.set(jobId, {
-      id: jobId,
+    mediaManager.pipelines.set(id, {
+      id,
       url,
       normalizedUrl,
       videoId,
-      status: "queued",
+      displayName: buildQueuedDisplayName(videoId, url),
       createdAt: Date.now(),
+      updatedAt: Date.now(),
+      stage: "download",
+      state: "queued",
+      pauseRequested: false,
+      deleted: false,
     });
     queuedCount += 1;
   }
@@ -294,105 +270,97 @@ export async function enqueueDownloads(
   };
 }
 
-export async function queueAudioExtraction(
-  videoFileName: string,
-): Promise<QueueAudioResult> {
-  await mkdir(DOWNLOADS_DIR, { recursive: true });
+export async function pauseProcessingItem(id: string) {
+  await syncPipelineStoreFromDisk();
 
-  const safeFileName = path.basename(videoFileName);
-  const videoExtension = path.extname(safeFileName).toLowerCase();
-
-  if (!VIDEO_EXTENSIONS.has(videoExtension)) {
-    throw new Error("Only downloaded video files can be processed.");
+  const record = mediaManager.pipelines.get(id);
+  if (!record || record.deleted) {
+    throw new Error("The selected video is no longer available.");
   }
 
-  const videoPath = path.join(DOWNLOADS_DIR, safeFileName);
-  await access(videoPath, constants.R_OK).catch(() => {
-    throw new Error("The selected video file is no longer available.");
-  });
-
-  const videoStem = path.basename(safeFileName, videoExtension);
-  const audioPath = path.join(DOWNLOADS_DIR, `${videoStem}.mp3`);
-
-  if (await fileExists(audioPath)) {
-    return {
-      status: "available",
-      audioFileName: path.basename(audioPath),
-      audioFilePath: path.relative(ROOT_DIR, audioPath),
-    };
+  if (record.state === "completed" || record.stage === "complete") {
+    return;
   }
 
-  const existingJob = mediaManager.audioJobs.get(videoStem);
-  if (existingJob?.status === "queued" || existingJob?.status === "extracting") {
-    return { status: existingJob.status };
+  record.pauseRequested = true;
+  if (record.state === "queued") {
+    record.state = "paused";
   }
-
-  mediaManager.audioJobs.set(videoStem, {
-    videoFileName: safeFileName,
-    videoStem,
-    status: "queued",
-    createdAt: Date.now(),
-  });
-
-  scheduleAudioPump();
-
-  return { status: "queued" };
+  record.updatedAt = Date.now();
 }
 
-export async function queueTranscriptGeneration(
+export async function resumeProcessingItem(id: string) {
+  await syncPipelineStoreFromDisk();
+
+  const record = mediaManager.pipelines.get(id);
+  if (!record || record.deleted) {
+    throw new Error("The selected video is no longer available.");
+  }
+
+  record.pauseRequested = false;
+  record.updatedAt = Date.now();
+
+  if (record.stage === "complete" && record.state === "completed") {
+    return;
+  }
+
+  if (record.state === "paused") {
+    record.state = "queued";
+    schedulePumpForStage(record.stage);
+  }
+}
+
+export async function deleteProcessingItem(id: string) {
+  await syncPipelineStoreFromDisk();
+
+  const record = mediaManager.pipelines.get(id);
+  if (!record || record.deleted) {
+    return;
+  }
+
+  record.deleted = true;
+  record.pauseRequested = false;
+  record.updatedAt = Date.now();
+
+  if (record.activeController) {
+    record.activeController.abort();
+    return;
+  }
+
+  await deletePipelineFiles(record);
+  mediaManager.pipelines.delete(id);
+}
+
+export async function getTranscriptBundle(
   videoFileName: string,
-): Promise<QueueTranscriptResult> {
-  await mkdir(DOWNLOADS_DIR, { recursive: true });
+): Promise<TranscriptBundle> {
+  await syncPipelineStoreFromDisk();
 
   const safeFileName = path.basename(videoFileName);
   const videoExtension = path.extname(safeFileName).toLowerCase();
 
   if (!VIDEO_EXTENSIONS.has(videoExtension)) {
-    throw new Error("Only downloaded video files can be transcribed.");
+    throw new Error("A downloaded video file is required.");
   }
 
   const videoStem = path.basename(safeFileName, videoExtension);
-  const audioPath = path.join(DOWNLOADS_DIR, `${videoStem}.mp3`);
   const transcriptPath = path.join(DOWNLOADS_DIR, `${videoStem}${TRANSCRIPT_EXTENSION}`);
 
-  await access(audioPath, constants.R_OK).catch(() => {
-    throw new Error("Extract the audio track before starting transcription.");
+  await access(transcriptPath, constants.R_OK).catch(() => {
+    throw new Error("The transcript is not available yet.");
   });
 
-  if (await fileExists(transcriptPath)) {
-    return {
-      status: "available",
-      transcriptFileName: path.basename(transcriptPath),
-      transcriptFilePath: path.relative(ROOT_DIR, transcriptPath),
-    };
-  }
+  const transcript = await readFile(transcriptPath, "utf8");
 
-  const existingJob = mediaManager.transcriptJobs.get(videoStem);
-  if (
-    existingJob?.status === "queued" ||
-    existingJob?.status === "transcribing"
-  ) {
-    return { status: existingJob.status };
-  }
-
-  mediaManager.transcriptJobs.set(videoStem, {
-    videoFileName: safeFileName,
-    videoStem,
-    audioFileName: path.basename(audioPath),
-    status: "queued",
-    createdAt: Date.now(),
-  });
-
-  scheduleTranscriptPump();
-
-  return { status: "queued" };
+  return {
+    transcript,
+    agentInstruction: buildAgentInstruction(transcript),
+  };
 }
 
 function createMediaManagerStore(): MediaManagerStore {
   return {
-    downloadJobs: new Map(),
-    audioJobs: new Map(),
-    transcriptJobs: new Map(),
+    pipelines: new Map(),
     recentFailures: [],
     activeDownloads: 0,
     activeAudioJobs: 0,
@@ -406,15 +374,67 @@ function createMediaManagerStore(): MediaManagerStore {
   };
 }
 
-function isActiveDownloadJob(
-  job: DownloadJob,
-): job is DownloadJob & { status: DownloadJobStatus } {
-  return job.status === "queued" || job.status === "downloading";
-}
-
-async function listDownloadedVideos(): Promise<VideoRecord[]> {
+async function syncPipelineStoreFromDisk() {
   await mkdir(DOWNLOADS_DIR, { recursive: true });
 
+  const assets = await collectDownloadedMedia();
+  const deletedFileNames = new Set(
+    Array.from(mediaManager.pipelines.values())
+      .filter((record) => record.deleted && record.fileName)
+      .map((record) => record.fileName as string),
+  );
+  const deletedVideoIds = new Set(
+    Array.from(mediaManager.pipelines.values())
+      .filter((record) => record.deleted && record.videoId)
+      .map((record) => record.videoId as string),
+  );
+  let needsDownloadPump = false;
+  let needsAudioPump = false;
+  let needsTranscriptPump = false;
+
+  for (const asset of assets) {
+    if (deletedFileNames.has(asset.fileName)) {
+      continue;
+    }
+
+    if (asset.videoId && deletedVideoIds.has(asset.videoId)) {
+      continue;
+    }
+
+    const record = findTrackedRecordForAsset(asset) ?? createHydratedPipelineRecord(asset);
+    if (!mediaManager.pipelines.has(record.id)) {
+      mediaManager.pipelines.set(record.id, record);
+    }
+
+    applyAssetToRecord(record, asset);
+
+    if (record.deleted || record.state !== "queued") {
+      continue;
+    }
+
+    if (record.stage === "download") {
+      needsDownloadPump = true;
+    } else if (record.stage === "audio") {
+      needsAudioPump = true;
+    } else if (record.stage === "transcript") {
+      needsTranscriptPump = true;
+    }
+  }
+
+  if (needsDownloadPump) {
+    scheduleDownloadPump();
+  }
+
+  if (needsAudioPump) {
+    scheduleAudioPump();
+  }
+
+  if (needsTranscriptPump) {
+    scheduleTranscriptPump();
+  }
+}
+
+async function collectDownloadedMedia(): Promise<ExistingVideoAsset[]> {
   const entries = await readdir(DOWNLOADS_DIR, { withFileTypes: true });
   const files = await Promise.all(
     entries
@@ -432,106 +452,188 @@ async function listDownloadedVideos(): Promise<VideoRecord[]> {
       }),
   );
 
-  const audioByStem = new Map<
-    string,
-    { fileName: string; filePath: string; modifiedAt: number }
-  >();
-  const transcriptByStem = new Map<
-    string,
-    { fileName: string; filePath: string; modifiedAt: number }
-  >();
+  const audioByStem = new Map<string, { fileName: string; filePath: string }>();
+  const transcriptByStem = new Map<string, { fileName: string; filePath: string }>();
 
   for (const file of files) {
     const extension = path.extname(file.name).toLowerCase();
-    if (!AUDIO_EXTENSIONS.has(extension)) {
-      if (extension !== TRANSCRIPT_EXTENSION) {
-        continue;
-      }
+    const stem = path.basename(file.name, extension);
 
-      const stem = path.basename(file.name, extension);
-      transcriptByStem.set(stem, {
+    if (AUDIO_EXTENSIONS.has(extension)) {
+      audioByStem.set(stem, {
         fileName: file.name,
         filePath: path.relative(ROOT_DIR, file.fullPath),
-        modifiedAt: file.modifiedAt,
       });
       continue;
     }
 
-    const stem = path.basename(file.name, extension);
-    audioByStem.set(stem, {
-      fileName: file.name,
-      filePath: path.relative(ROOT_DIR, file.fullPath),
-      modifiedAt: file.modifiedAt,
-    });
+    if (extension === TRANSCRIPT_EXTENSION) {
+      transcriptByStem.set(stem, {
+        fileName: file.name,
+        filePath: path.relative(ROOT_DIR, file.fullPath),
+      });
+    }
   }
 
-  const videos = files
+  return files
     .filter((file) => VIDEO_EXTENSIONS.has(path.extname(file.name).toLowerCase()))
-    .sort((left, right) => right.modifiedAt - left.modifiedAt);
+    .map((file) => {
+      const extension = path.extname(file.name).toLowerCase();
+      const stem = path.basename(file.name, extension);
+      const videoId = extractVideoIdFromFileStem(stem);
+      const normalizedStem = videoId ? stem.slice(0, -(videoId.length + 1)) : stem;
 
-  return videos.map((video) => {
-    const extension = path.extname(video.name);
-    const stem = path.basename(video.name, extension);
-    const audioFile = audioByStem.get(stem);
-    const audioJob = mediaManager.audioJobs.get(stem);
-    const transcriptFile = transcriptByStem.get(stem);
-    const transcriptJob = mediaManager.transcriptJobs.get(stem);
+      return {
+        fileName: file.name,
+        filePath: path.relative(ROOT_DIR, file.fullPath),
+        displayName: formatDisplayName(normalizedStem),
+        videoId,
+        sizeBytes: file.sizeBytes,
+        modifiedAt: file.modifiedAt,
+        audioFileName: audioByStem.get(stem)?.fileName,
+        audioFilePath: audioByStem.get(stem)?.filePath,
+        transcriptFileName: transcriptByStem.get(stem)?.fileName,
+        transcriptFilePath: transcriptByStem.get(stem)?.filePath,
+      };
+    });
+}
 
-    let audioStatus: AudioStatus = "missing";
-    let audioFileName = audioFile?.fileName;
-    let audioFilePath = audioFile?.filePath;
-    let audioError: string | undefined;
-    let transcriptStatus: TranscriptStatus = "missing";
-    let transcriptFileName = transcriptFile?.fileName;
-    let transcriptFilePath = transcriptFile?.filePath;
-    let transcriptError: string | undefined;
-
-    if (audioFile) {
-      audioStatus = "available";
-    } else if (audioJob?.status === "queued" || audioJob?.status === "extracting") {
-      audioStatus = audioJob.status;
-    } else if (audioJob?.status === "failed") {
-      audioStatus = "failed";
-      audioError = audioJob.error;
-    } else if (audioJob?.status === "completed") {
-      audioFileName = audioJob.audioFileName;
-      audioFilePath = audioJob.audioFilePath;
-      audioStatus = audioJob.audioFilePath ? "available" : "missing";
+function findTrackedRecordForAsset(asset: ExistingVideoAsset) {
+  return Array.from(mediaManager.pipelines.values()).find((record) => {
+    if (record.deleted) {
+      return false;
     }
 
-    if (transcriptFile) {
-      transcriptStatus = "available";
-    } else if (
-      transcriptJob?.status === "queued" ||
-      transcriptJob?.status === "transcribing"
-    ) {
-      transcriptStatus = transcriptJob.status;
-    } else if (transcriptJob?.status === "failed") {
-      transcriptStatus = "failed";
-      transcriptError = transcriptJob.error;
-    } else if (transcriptJob?.status === "completed") {
-      transcriptFileName = transcriptJob.transcriptFileName;
-      transcriptFilePath = transcriptJob.transcriptFilePath;
-      transcriptStatus = transcriptJob.transcriptFilePath ? "available" : "missing";
-    }
-
-    return {
-      fileName: video.name,
-      filePath: path.relative(ROOT_DIR, video.fullPath),
-      displayName: stem.replaceAll("_", " "),
-      videoId: extractVideoIdFromFileStem(stem),
-      sizeBytes: video.sizeBytes,
-      modifiedAt: video.modifiedAt,
-      audioStatus,
-      audioFileName,
-      audioFilePath,
-      audioError,
-      transcriptStatus,
-      transcriptFileName,
-      transcriptFilePath,
-      transcriptError,
-    };
+    return (
+      record.fileName === asset.fileName ||
+      (asset.videoId !== null && record.videoId === asset.videoId)
+    );
   });
+}
+
+function createHydratedPipelineRecord(asset: ExistingVideoAsset): PipelineRecord {
+  const { stage, state } = getStageFromAsset(asset);
+
+  return {
+    id: randomUUID(),
+    url: "",
+    normalizedUrl: asset.filePath,
+    videoId: asset.videoId,
+    displayName: asset.displayName,
+    createdAt: asset.modifiedAt,
+    updatedAt: asset.modifiedAt,
+    stage,
+    state,
+    pauseRequested: false,
+    deleted: false,
+    fileName: asset.fileName,
+    filePath: asset.filePath,
+    sizeBytes: asset.sizeBytes,
+    modifiedAt: asset.modifiedAt,
+    audioFileName: asset.audioFileName,
+    audioFilePath: asset.audioFilePath,
+    transcriptFileName: asset.transcriptFileName,
+    transcriptFilePath: asset.transcriptFilePath,
+  };
+}
+
+function applyAssetToRecord(record: PipelineRecord, asset: ExistingVideoAsset) {
+  record.fileName = asset.fileName;
+  record.filePath = asset.filePath;
+  record.displayName = asset.displayName;
+  record.videoId = asset.videoId;
+  record.sizeBytes = asset.sizeBytes;
+  record.modifiedAt = asset.modifiedAt;
+  record.audioFileName = asset.audioFileName;
+  record.audioFilePath = asset.audioFilePath;
+  record.transcriptFileName = asset.transcriptFileName;
+  record.transcriptFilePath = asset.transcriptFilePath;
+  record.updatedAt = Date.now();
+
+  if (record.deleted) {
+    return;
+  }
+
+  if (asset.transcriptFilePath) {
+    record.stage = "complete";
+    record.state = "completed";
+    record.pauseRequested = false;
+    record.error = undefined;
+    return;
+  }
+
+  if (asset.audioFilePath) {
+    if (record.stage !== "transcript") {
+      record.stage = "transcript";
+      record.state = record.pauseRequested ? "paused" : "queued";
+      record.error = undefined;
+    } else if (record.state !== "running" && record.state !== "failed") {
+      record.state = record.pauseRequested ? "paused" : "queued";
+      record.error = undefined;
+    }
+    return;
+  }
+
+  if (record.stage === "download" && record.state !== "running") {
+    record.stage = "audio";
+    record.state = record.pauseRequested ? "paused" : "queued";
+    record.error = undefined;
+  }
+}
+
+function getStageFromAsset(asset: ExistingVideoAsset): Pick<PipelineRecord, "stage" | "state"> {
+  if (asset.transcriptFilePath) {
+    return {
+      stage: "complete",
+      state: "completed",
+    };
+  }
+
+  if (asset.audioFilePath) {
+    return {
+      stage: "transcript",
+      state: "queued",
+    };
+  }
+
+  return {
+    stage: "audio",
+    state: "queued",
+  };
+}
+
+function comparePipelineRecords(left: PipelineRecord, right: PipelineRecord) {
+  const leftCompleted = left.stage === "complete" && left.state === "completed";
+  const rightCompleted = right.stage === "complete" && right.state === "completed";
+
+  if (leftCompleted !== rightCompleted) {
+    return leftCompleted ? 1 : -1;
+  }
+
+  return left.createdAt - right.createdAt;
+}
+
+function toProcessingItem(record: PipelineRecord): ProcessingItem {
+  return {
+    id: record.id,
+    url: record.url,
+    displayName: record.displayName,
+    videoId: record.videoId,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    stage: record.stage,
+    state: record.state,
+    pauseRequested: record.pauseRequested,
+    fileName: record.fileName,
+    filePath: record.filePath,
+    sizeBytes: record.sizeBytes,
+    modifiedAt: record.modifiedAt,
+    audioFileName: record.audioFileName,
+    audioFilePath: record.audioFilePath,
+    transcriptFileName: record.transcriptFileName,
+    transcriptFilePath: record.transcriptFilePath,
+    error: record.error,
+  };
 }
 
 async function getDependencyStatuses(): Promise<DependencyStatus[]> {
@@ -574,6 +676,22 @@ async function getDependencyStatuses(): Promise<DependencyStatus[]> {
   ];
 }
 
+function schedulePumpForStage(stage: PipelineStage) {
+  if (stage === "download") {
+    scheduleDownloadPump();
+    return;
+  }
+
+  if (stage === "audio") {
+    scheduleAudioPump();
+    return;
+  }
+
+  if (stage === "transcript") {
+    scheduleTranscriptPump();
+  }
+}
+
 function scheduleDownloadPump() {
   if (mediaManager.downloadPumpScheduled) {
     return;
@@ -585,23 +703,30 @@ function scheduleDownloadPump() {
     mediaManager.downloadPumpScheduled = false;
 
     while (mediaManager.activeDownloads < MAX_CONCURRENT_DOWNLOADS) {
-      const nextJob = Array.from(mediaManager.downloadJobs.values())
-        .filter((job) => job.status === "queued")
+      const nextRecord = Array.from(mediaManager.pipelines.values())
+        .filter(
+          (record) =>
+            !record.deleted &&
+            record.stage === "download" &&
+            record.state === "queued",
+        )
         .sort((left, right) => left.createdAt - right.createdAt)[0];
 
-      if (!nextJob) {
+      if (!nextRecord) {
         break;
       }
 
-      void runDownloadJob(nextJob);
+      void runDownloadJob(nextRecord);
     }
   });
 }
 
-async function runDownloadJob(job: DownloadJob) {
+async function runDownloadJob(record: PipelineRecord) {
   mediaManager.activeDownloads += 1;
-  job.status = "downloading";
-  job.startedAt = Date.now();
+  record.state = "running";
+  record.startedAt = Date.now();
+  record.updatedAt = Date.now();
+  record.activeController = new AbortController();
 
   try {
     await mkdir(DOWNLOADS_DIR, { recursive: true });
@@ -624,7 +749,7 @@ async function runDownloadJob(job: DownloadJob) {
       outputTemplate,
       "--format",
       "b[ext=mp4]/b",
-      job.url,
+      record.url,
     ];
 
     const { stdout, stderr } = await execFileAsync(ytDlpPath, args, {
@@ -633,6 +758,7 @@ async function runDownloadJob(job: DownloadJob) {
         PYTHONIOENCODING: "utf-8",
       },
       maxBuffer: 1024 * 1024 * 10,
+      signal: record.activeController.signal,
     });
 
     const savedPath = extractSavedPath(stdout);
@@ -640,27 +766,38 @@ async function runDownloadJob(job: DownloadJob) {
       throw new Error(stderr.trim() || "The downloaded file path was not returned.");
     }
 
-    job.status = "completed";
-    job.finishedAt = Date.now();
-    job.fileName = path.basename(savedPath);
-    job.filePath = path.relative(ROOT_DIR, savedPath);
-    job.error = undefined;
+    await populateVideoMetadata(record, savedPath);
+    record.finishedAt = Date.now();
+    record.error = undefined;
+
+    advanceToNextStage(record);
   } catch (error) {
+    if (!shouldRecordPipelineFailure(record, error)) {
+      return;
+    }
+
     const message =
       error instanceof Error ? error.message : "Unable to download the video.";
 
-    job.status = "failed";
-    job.finishedAt = Date.now();
-    job.error = message;
+    record.state = "failed";
+    record.finishedAt = Date.now();
+    record.updatedAt = Date.now();
+    record.error = message;
 
     recordFailure({
       kind: "download",
-      label: job.url,
+      label: record.url,
       message,
     });
   } finally {
     mediaManager.activeDownloads -= 1;
-    pruneFinishedJobs();
+    record.activeController = undefined;
+
+    if (record.deleted) {
+      await deletePipelineFiles(record);
+      mediaManager.pipelines.delete(record.id);
+    }
+
     scheduleDownloadPump();
   }
 }
@@ -676,37 +813,52 @@ function scheduleAudioPump() {
     mediaManager.audioPumpScheduled = false;
 
     while (mediaManager.activeAudioJobs < MAX_CONCURRENT_AUDIO_JOBS) {
-      const nextJob = Array.from(mediaManager.audioJobs.values())
-        .filter((job) => job.status === "queued")
+      const nextRecord = Array.from(mediaManager.pipelines.values())
+        .filter(
+          (record) =>
+            !record.deleted &&
+            record.stage === "audio" &&
+            record.state === "queued",
+        )
         .sort((left, right) => left.createdAt - right.createdAt)[0];
 
-      if (!nextJob) {
+      if (!nextRecord) {
         break;
       }
 
-      void runAudioJob(nextJob);
+      void runAudioJob(nextRecord);
     }
   });
 }
 
-async function runAudioJob(job: AudioJob) {
-  mediaManager.activeAudioJobs += 1;
-  job.status = "extracting";
-  job.startedAt = Date.now();
+async function runAudioJob(record: PipelineRecord) {
+  if (!record.fileName) {
+    record.state = "failed";
+    record.error = "The downloaded video file is no longer available.";
+    record.updatedAt = Date.now();
+    return;
+  }
 
-  const videoPath = path.join(DOWNLOADS_DIR, job.videoFileName);
-  const audioPath = path.join(DOWNLOADS_DIR, `${job.videoStem}.mp3`);
-  const tempAudioPath = path.join(DOWNLOADS_DIR, `${job.videoStem}.partial.mp3`);
+  mediaManager.activeAudioJobs += 1;
+  record.state = "running";
+  record.startedAt = Date.now();
+  record.updatedAt = Date.now();
+  record.activeController = new AbortController();
+
+  const videoPath = path.join(DOWNLOADS_DIR, record.fileName);
+  const videoStem = path.basename(record.fileName, path.extname(record.fileName));
+  const audioPath = path.join(DOWNLOADS_DIR, `${videoStem}.mp3`);
+  const tempAudioPath = path.join(DOWNLOADS_DIR, `${videoStem}.partial.mp3`);
 
   try {
     await access(videoPath, constants.R_OK);
 
     if (await fileExists(audioPath)) {
-      job.status = "completed";
-      job.finishedAt = Date.now();
-      job.audioFileName = path.basename(audioPath);
-      job.audioFilePath = path.relative(ROOT_DIR, audioPath);
-      job.error = undefined;
+      record.audioFileName = path.basename(audioPath);
+      record.audioFilePath = path.relative(ROOT_DIR, audioPath);
+      record.finishedAt = Date.now();
+      record.error = undefined;
+      advanceToNextStage(record);
       return;
     }
 
@@ -727,34 +879,48 @@ async function runAudioJob(job: AudioJob) {
 
     await execFileAsync(ffmpegPath, args, {
       maxBuffer: 1024 * 1024 * 10,
+      signal: record.activeController.signal,
     });
 
     await rename(tempAudioPath, audioPath);
 
-    job.status = "completed";
-    job.finishedAt = Date.now();
-    job.audioFileName = path.basename(audioPath);
-    job.audioFilePath = path.relative(ROOT_DIR, audioPath);
-    job.error = undefined;
+    record.audioFileName = path.basename(audioPath);
+    record.audioFilePath = path.relative(ROOT_DIR, audioPath);
+    record.finishedAt = Date.now();
+    record.error = undefined;
+
+    advanceToNextStage(record);
   } catch (error) {
+    await unlink(tempAudioPath).catch(() => undefined);
+
+    if (!shouldRecordPipelineFailure(record, error)) {
+      return;
+    }
+
     const message =
       error instanceof Error
         ? error.message
         : "Unable to extract the audio track.";
 
-    job.status = "failed";
-    job.finishedAt = Date.now();
-    job.error = message;
-
-    await unlink(tempAudioPath).catch(() => undefined);
+    record.state = "failed";
+    record.finishedAt = Date.now();
+    record.updatedAt = Date.now();
+    record.error = message;
 
     recordFailure({
       kind: "audio",
-      label: job.videoFileName,
+      label: record.fileName,
       message,
     });
   } finally {
     mediaManager.activeAudioJobs -= 1;
+    record.activeController = undefined;
+
+    if (record.deleted) {
+      await deletePipelineFiles(record);
+      mediaManager.pipelines.delete(record.id);
+    }
+
     scheduleAudioPump();
   }
 }
@@ -770,28 +936,43 @@ function scheduleTranscriptPump() {
     mediaManager.transcriptPumpScheduled = false;
 
     while (mediaManager.activeTranscriptJobs < MAX_CONCURRENT_TRANSCRIPT_JOBS) {
-      const nextJob = Array.from(mediaManager.transcriptJobs.values())
-        .filter((job) => job.status === "queued")
+      const nextRecord = Array.from(mediaManager.pipelines.values())
+        .filter(
+          (record) =>
+            !record.deleted &&
+            record.stage === "transcript" &&
+            record.state === "queued",
+        )
         .sort((left, right) => left.createdAt - right.createdAt)[0];
 
-      if (!nextJob) {
+      if (!nextRecord) {
         break;
       }
 
-      void runTranscriptJob(nextJob);
+      void runTranscriptJob(nextRecord);
     }
   });
 }
 
-async function runTranscriptJob(job: TranscriptJob) {
-  mediaManager.activeTranscriptJobs += 1;
-  job.status = "transcribing";
-  job.startedAt = Date.now();
+async function runTranscriptJob(record: PipelineRecord) {
+  if (!record.audioFileName || !record.fileName) {
+    record.state = "failed";
+    record.error = "The audio file is no longer available.";
+    record.updatedAt = Date.now();
+    return;
+  }
 
-  const audioPath = path.join(DOWNLOADS_DIR, job.audioFileName);
+  mediaManager.activeTranscriptJobs += 1;
+  record.state = "running";
+  record.startedAt = Date.now();
+  record.updatedAt = Date.now();
+  record.activeController = new AbortController();
+
+  const audioPath = path.join(DOWNLOADS_DIR, record.audioFileName);
+  const videoStem = path.basename(record.fileName, path.extname(record.fileName));
   const transcriptPath = path.join(
     DOWNLOADS_DIR,
-    `${job.videoStem}${TRANSCRIPT_EXTENSION}`,
+    `${videoStem}${TRANSCRIPT_EXTENSION}`,
   );
   const tempOutputDir = path.join(LOCAL_TMP_DIR, `whisper-${randomUUID()}`);
 
@@ -799,11 +980,11 @@ async function runTranscriptJob(job: TranscriptJob) {
     await access(audioPath, constants.R_OK);
 
     if (await fileExists(transcriptPath)) {
-      job.status = "completed";
-      job.finishedAt = Date.now();
-      job.transcriptFileName = path.basename(transcriptPath);
-      job.transcriptFilePath = path.relative(ROOT_DIR, transcriptPath);
-      job.error = undefined;
+      record.transcriptFileName = path.basename(transcriptPath);
+      record.transcriptFilePath = path.relative(ROOT_DIR, transcriptPath);
+      record.finishedAt = Date.now();
+      record.error = undefined;
+      advanceToNextStage(record);
       return;
     }
 
@@ -811,19 +992,29 @@ async function runTranscriptJob(job: TranscriptJob) {
 
     const whisperCliPath = await ensureWhisperRuntime();
     try {
-      await runWhisperCli(whisperCliPath, audioPath, tempOutputDir);
+      await runWhisperCli(
+        whisperCliPath,
+        audioPath,
+        tempOutputDir,
+        record.activeController.signal,
+      );
     } catch (error) {
       if (!isWhisperChecksumError(error)) {
         throw error;
       }
 
       await removeCorruptedWhisperModel();
-      await runWhisperCli(whisperCliPath, audioPath, tempOutputDir);
+      await runWhisperCli(
+        whisperCliPath,
+        audioPath,
+        tempOutputDir,
+        record.activeController.signal,
+      );
     }
 
     const tempTranscriptPath = path.join(
       tempOutputDir,
-      `${job.videoStem}${TRANSCRIPT_EXTENSION}`,
+      `${videoStem}${TRANSCRIPT_EXTENSION}`,
     );
     await access(tempTranscriptPath, constants.R_OK).catch(() => {
       throw new Error("Whisper did not produce a transcript file.");
@@ -831,37 +1022,201 @@ async function runTranscriptJob(job: TranscriptJob) {
 
     await rename(tempTranscriptPath, transcriptPath);
 
-    job.status = "completed";
-    job.finishedAt = Date.now();
-    job.transcriptFileName = path.basename(transcriptPath);
-    job.transcriptFilePath = path.relative(ROOT_DIR, transcriptPath);
-    job.error = undefined;
+    record.transcriptFileName = path.basename(transcriptPath);
+    record.transcriptFilePath = path.relative(ROOT_DIR, transcriptPath);
+    record.finishedAt = Date.now();
+    record.error = undefined;
+
+    advanceToNextStage(record);
   } catch (error) {
+    if (!shouldRecordPipelineFailure(record, error)) {
+      return;
+    }
+
     const message =
       error instanceof Error ? error.message : "Unable to transcribe the audio.";
 
-    job.status = "failed";
-    job.finishedAt = Date.now();
-    job.error = message;
+    record.state = "failed";
+    record.finishedAt = Date.now();
+    record.updatedAt = Date.now();
+    record.error = message;
 
     recordFailure({
       kind: "transcript",
-      label: job.videoFileName,
+      label: record.fileName,
       message,
     });
   } finally {
     mediaManager.activeTranscriptJobs -= 1;
+    record.activeController = undefined;
     await rm(tempOutputDir, { recursive: true, force: true }).catch(
       () => undefined,
     );
+
+    if (record.deleted) {
+      await deletePipelineFiles(record);
+      mediaManager.pipelines.delete(record.id);
+    }
+
     scheduleTranscriptPump();
   }
+}
+
+function advanceToNextStage(record: PipelineRecord) {
+  if (record.deleted) {
+    return;
+  }
+
+  record.updatedAt = Date.now();
+
+  if (record.stage === "download") {
+    record.stage = "audio";
+  } else if (record.stage === "audio") {
+    record.stage = "transcript";
+  } else if (record.stage === "transcript") {
+    record.stage = "complete";
+    record.state = "completed";
+    record.pauseRequested = false;
+    record.error = undefined;
+    return;
+  }
+
+  record.state = record.pauseRequested ? "paused" : "queued";
+  record.error = undefined;
+
+  if (record.state === "queued") {
+    schedulePumpForStage(record.stage);
+  }
+}
+
+async function populateVideoMetadata(record: PipelineRecord, savedPath: string) {
+  const videoStats = await stat(savedPath);
+  const fileName = path.basename(savedPath);
+  const videoExtension = path.extname(fileName).toLowerCase();
+  const videoStem = path.basename(fileName, videoExtension);
+  const videoId = extractVideoIdFromFileStem(videoStem);
+  const normalizedStem = videoId ? videoStem.slice(0, -(videoId.length + 1)) : videoStem;
+
+  record.fileName = fileName;
+  record.filePath = path.relative(ROOT_DIR, savedPath);
+  record.displayName = formatDisplayName(normalizedStem);
+  record.videoId = videoId;
+  record.sizeBytes = videoStats.size;
+  record.modifiedAt = videoStats.mtimeMs;
+  record.updatedAt = Date.now();
+}
+
+function shouldRecordPipelineFailure(record: PipelineRecord, error: unknown) {
+  if (record.deleted) {
+    return false;
+  }
+
+  return !isAbortError(error);
+}
+
+async function deletePipelineFiles(record: PipelineRecord) {
+  const partialAudioPath =
+    record.fileName && record.stage !== "download"
+      ? path.join(
+          DOWNLOADS_DIR,
+          `${path.basename(record.fileName, path.extname(record.fileName))}.partial.mp3`,
+        )
+      : undefined;
+  const absolutePaths = [
+    record.fileName ? path.join(DOWNLOADS_DIR, record.fileName) : undefined,
+    record.audioFileName ? path.join(DOWNLOADS_DIR, record.audioFileName) : undefined,
+    record.transcriptFileName
+      ? path.join(DOWNLOADS_DIR, record.transcriptFileName)
+      : undefined,
+    partialAudioPath,
+  ].filter((value): value is string => Boolean(value));
+
+  await Promise.all(absolutePaths.map((filePath) => unlink(filePath).catch(() => undefined)));
+}
+
+function recordFailure(failure: Omit<FailureRecord, "id" | "createdAt">) {
+  mediaManager.recentFailures.unshift({
+    ...failure,
+    id: randomUUID(),
+    createdAt: Date.now(),
+  });
+  mediaManager.recentFailures = mediaManager.recentFailures.slice(0, MAX_FAILURES);
+}
+
+function buildQueuedDisplayName(videoId: string | null, url: string) {
+  if (videoId) {
+    return `YouTube video ${videoId}`;
+  }
+
+  return url;
+}
+
+function formatDisplayName(value: string) {
+  return value.replaceAll("_", " ").trim();
+}
+
+function buildAgentInstruction(transcript: string) {
+  return [
+    "You are reviewing a video transcript and need to extract the most useful insights from it.",
+    "",
+    "Return the result in clear Markdown using the structure below.",
+    "",
+    "Rules:",
+    "- Use only information supported by the transcript.",
+    "- Do not invent facts, examples, principles, or guidance that are not present or strongly implied.",
+    "- Keep the output concise, concrete, and easy to scan.",
+    "- Preserve chronological order in the Topics Covered section.",
+    "- If a section is not supported by the transcript, omit that section entirely.",
+    "- Prefer practical takeaways, frameworks, lessons, and examples over filler.",
+    "",
+    "Required structure:",
+    "## Summary",
+    "Write one short paragraph explaining what the video is about and what a viewer can expect from it.",
+    "",
+    "## Topics Covered",
+    "- List the topics covered in chronological order.",
+    "",
+    "Optional sections to include only when supported by the transcript:",
+    "## Principles",
+    "- List clear principles, lessons, frameworks, or mental models that can be extracted from the video.",
+    "",
+    "## Practical Guidance",
+    "For each practical method or recommendation, use this format:",
+    "### Short title",
+    "1. Step one",
+    "2. Step two",
+    "3. Step three",
+    "",
+    "## Cases and Examples",
+    "For each case or example, use this format:",
+    "### Short title",
+    "Write a short explanation of the example, case, or scenario discussed in the video.",
+    "",
+    "Transcript:",
+    transcript.trim(),
+  ].join("\n");
+}
+
+function extractSavedPath(stdout: string) {
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .at(-1);
+}
+
+function isAbortError(error: unknown) {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.message.toLowerCase().includes("aborted"))
+  );
 }
 
 async function runWhisperCli(
   whisperCliPath: string,
   audioPath: string,
   outputDir: string,
+  signal: AbortSignal,
 ) {
   const args = [
     audioPath,
@@ -885,34 +1240,8 @@ async function runWhisperCli(
       XDG_CACHE_HOME: LOCAL_CACHE_DIR,
     },
     maxBuffer: 1024 * 1024 * 10,
+    signal,
   });
-}
-
-function pruneFinishedJobs() {
-  const finishedJobs = Array.from(mediaManager.downloadJobs.values())
-    .filter((job) => job.status === "completed" || job.status === "failed")
-    .sort((left, right) => (right.finishedAt ?? 0) - (left.finishedAt ?? 0));
-
-  for (const job of finishedJobs.slice(25)) {
-    mediaManager.downloadJobs.delete(job.id);
-  }
-}
-
-function recordFailure(failure: Omit<FailureRecord, "id" | "createdAt">) {
-  mediaManager.recentFailures.unshift({
-    ...failure,
-    id: randomUUID(),
-    createdAt: Date.now(),
-  });
-  mediaManager.recentFailures = mediaManager.recentFailures.slice(0, MAX_FAILURES);
-}
-
-function extractSavedPath(stdout: string) {
-  return stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .at(-1);
 }
 
 function isYoutubeUrl(value: string) {
