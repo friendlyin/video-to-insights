@@ -1,36 +1,99 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Video To Insights
 
-## Getting Started
+Turn YouTube videos into transcripts and ready-to-use AI prompts.
 
-First, run the development server:
+![Video To Insights app screenshot](public/Screenshot%202026-05-24%20at%205.08.35%E2%80%AFPM.png)
+
+## What It Does
+
+Video To Insights is a small local app for turning useful videos into something you can work with fast.
+
+Paste one or more YouTube links and the app will:
+
+- download the video
+- extract the audio
+- transcribe the audio into text
+- show the transcript in the app
+- generate a ready-made prompt you can paste into an AI tool to get structured insights
+
+Everything runs through one queue. You can pause a video, continue it later, or delete it at any stage.
+
+Transcription is done locally with OpenAI Whisper. By default, this app uses the `base.en` model, which is a practical balance between speed and quality for English-language videos.
+
+## Good Use Cases
+
+- turn educational videos into readable notes
+- pull key ideas from interviews and podcasts
+- prepare transcripts for research or content review
+- create a clean prompt for an AI agent to summarize lessons, principles, examples, and practical guidance
+
+## What You Get
+
+For completed videos, the app gives you:
+
+- the plain transcript
+- a copy button for the transcript
+- an "Instruction for agent" view
+- a copy button for that instruction
+
+The instruction is designed to help an AI tool return:
+
+- a short summary
+- topics covered in order
+- principles and frameworks, when present
+- practical guidance, when present
+- cases and examples, when present
+
+## Install Locally
+
+### Requirements
+
+- Node.js `20.9+`
+- `pnpm`
+- Python `3.8` to `3.11` for transcription
+
+### 1. Clone the project
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+git clone https://github.com/friendlyin/video-to-insights
+cd video-to-insights
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2. Install dependencies
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+pnpm install
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+### 3. Start the app
 
-## Learn More
+```bash
+pnpm dev
+```
 
-To learn more about Next.js, take a look at the following resources:
+Open `http://localhost:3000` in your browser.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## First Run Notes
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- Downloaded files are saved in `downloads/`
+- The app fetches its helper tools automatically when needed
+- The first transcription can take longer because Whisper and its model may need to be installed
 
-## Deploy on Vercel
+## Typical Flow
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+1. Paste YouTube links into the app.
+2. Let the queue process each video.
+3. Open the transcript when it is ready.
+4. Copy the transcript or the AI instruction.
+5. Paste the instruction into your AI tool of choice.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Terminal Commands
+
+If you just want the shortest version:
+
+```bash
+git clone https://github.com/friendlyin/video-to-insights
+cd video-to-insights
+pnpm install
+pnpm dev
+```
